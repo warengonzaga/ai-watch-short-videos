@@ -1,10 +1,10 @@
 # AI Watch Short Videos
 
-![AI Watch Short Videos banner — Timestamped video context for AI](<assets/ai-watch-short-videos-banner.svg>)
+![AI Watch Short Videos banner — A plugin that lets your AI watch short videos.](<assets/ai-watch-short-videos-banner.svg>)
 <!-- Created with GitHub Repo Banner by Waren Gonzaga: https://ghrb.waren.build -->
-<!-- Generator URL: https://ghrb.waren.build/render/banner?header=AI+Watch+Short+Videos&subheader=Timestamped+video+context+for+AI&bg=101E35-244872&color=F6FAFF&subheadercolor=C5DCFF&headerfont=Inter&subheaderfont=Inter&stats=false&support=true&watermarkpos=bottom-right -->
+<!-- Generator URL: https://ghrb.waren.build/render/banner?header=AI+Watch+Short+Videos&subheader=A+plugin+that+lets+your+AI+watch+short+videos.&bg=101E35-244872&color=F6FAFF&subheadercolor=C5DCFF&headerfont=Inter&subheaderfont=Inter&stats=false&support=true&watermarkpos=bottom-right -->
 
-A local Codex plugin and Rust CLI that prepares timestamped media facts for an AI agent. The Rust tool scans media and writes a JSON manifest; Codex uses that context to decide what analysis to request. The Python CLI remains available as a reference.
+A plugin that lets your AI watch short videos. It scans audio and visuals locally, then returns timestamped context for an AI agent.
 
 ## ✨ Features
 
