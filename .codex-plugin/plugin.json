@@ -1,6 +1,6 @@
 {
   "name": "watch-short-videos",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Extract timestamped frames and captions from short videos using local tools.",
   "skills": "./skills/",
   "interface": {
