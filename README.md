@@ -10,7 +10,7 @@ A plugin that lets your AI watch short videos. It scans audio and visuals locall
 
 - Works with YouTube Shorts, TikToks, Instagram Reels, and Facebook Reels when the link is supported by `yt-dlp`.
 - Scans locally for stream and caption availability, then suggests timestamped visual and audible moments.
-- Supports explicit scan, transcript, visual, and combined analysis. Transcript can use available WebVTT captions or optional local Whisper.
+- Supports caption-only extraction plus scan, transcript, visual, and combined analysis. Transcript can use available WebVTT captions or optional local Whisper.
 - Keeps downloaded media, frames, and JSON manifests in the local cache. Scan does not export frames, transcribe speech, or call an AI model.
 
 ## 🚀 Getting Started
@@ -37,11 +37,14 @@ The scan returns compact JSON with duration, stream and caption availability, an
 From a clone of this repository, you can also run the CLI directly:
 
 ```sh
+cargo run --quiet --bin watch-short-videos -- extract "VIDEO_URL" --analysis captions
 cargo run --quiet --bin watch-short-videos -- extract "VIDEO_URL" --analysis scan
 cargo run --quiet --bin watch-short-videos -- extract "VIDEO_URL" --analysis transcript
 cargo run --quiet --bin watch-short-videos -- extract "VIDEO_URL" --analysis visual --timestamps 12,28
 cargo run --quiet --bin watch-short-videos -- extract "VIDEO_URL" --analysis combined --mode full
 ```
+
+Use `--analysis captions` for published WebVTT text and cue timestamps without downloading video or running FFmpeg, ffprobe, or Whisper. It requires only `yt-dlp` besides the Rust CLI and does not apply the 10-minute media limit. It reports missing or blocked captions instead of silently downloading video or starting transcription.
 
 The CLI prints the path to its JSON manifest. It uses local `yt-dlp`, FFmpeg, and `ffprobe` for extraction. It does not use browser cookies. Availability varies by link and downloader version.
 
