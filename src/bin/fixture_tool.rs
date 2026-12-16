@@ -5,10 +5,23 @@ use std::path::PathBuf;
 
 fn main() {
     let args = env::args().skip(1).collect::<Vec<_>>();
+    if env::var_os("WSV_FIXTURE_NO_MEDIA").is_some()
+        && !["--dump-single-json", "--skip-download"]
+            .iter()
+            .any(|flag| args.iter().any(|arg| arg == flag))
+    {
+        let path = env::var_os("WSV_FIXTURE_NO_MEDIA").unwrap();
+        fs::write(path, "unexpected media command").unwrap();
+        std::process::exit(1);
+    }
     if args.iter().any(|arg| arg == "--dump-single-json") {
         let scenario = env::var("WSV_FIXTURE_CAPTIONS").unwrap_or_else(|_| "none".to_owned());
         let info = match scenario.as_str() {
             "creator" => {
+                r#"{"language":"en","subtitles":{"en":[{"ext":"vtt"}]},"automatic_captions":{"en-orig":[{"ext":"vtt"}]}}"#
+            }
+            "long" => r#"{"duration":1393,"language":"en","subtitles":{"en":[{"ext":"vtt"}]}}"#,
+            "rate-limited" => {
                 r#"{"language":"en","subtitles":{"en":[{"ext":"vtt"}]},"automatic_captions":{"en-orig":[{"ext":"vtt"}]}}"#
             }
             "automatic" => r#"{"language":"en","automatic_captions":{"en-orig":[{"ext":"vtt"}]}}"#,
@@ -20,24 +33,33 @@ fn main() {
     if args.contains(&"--write-subs".to_owned()) || args.contains(&"--write-auto-subs".to_owned()) {
         let auto = args.contains(&"--write-auto-subs".to_owned());
         let scenario = env::var("WSV_FIXTURE_CAPTIONS").unwrap_or_else(|_| "none".to_owned());
+        if scenario == "rate-limited" {
+            eprintln!(
+                "ERROR: Unable to download video subtitles: HTTP Error 429: Too Many Requests"
+            );
+            std::process::exit(1);
+        }
         let expected = if auto { "automatic" } else { "creator" };
         let language = args
             .iter()
             .position(|arg| arg == "--sub-langs")
             .map(|index| args[index + 1].as_str())
             .unwrap_or("");
-        if scenario == expected && (language == "en" || language == "en-orig") {
+        if (scenario == expected || (scenario == "long" && !auto))
+            && (language == "en" || language == "en-orig")
+        {
             let template = args
                 .iter()
                 .position(|arg| arg == "-o")
                 .map(|index| &args[index + 1])
                 .unwrap();
             let path = PathBuf::from(template.replace("%(ext)s", "en.vtt"));
-            fs::write(
-                path,
-                "WEBVTT\n\n00:00:00.100 --> 00:00:00.800\n<c>Hello &amp; Kumusta</c>\n\n00:00:00.800 --> 00:00:01.500\nFollow me.\n",
-            )
-            .unwrap();
+            let data = if scenario == "long" {
+                "WEBVTT\n\n00:00:04.100 --> 00:00:05.500\nOpening caption.\n\n00:22:22.150 --> 00:22:25.500\nThe closing caption &amp; timing.\n"
+            } else {
+                "WEBVTT\n\n00:00:00.100 --> 00:00:00.800\n<c>Hello &amp; Kumusta</c>\n\n00:00:00.800 --> 00:00:01.500\nFollow me.\n"
+            };
+            fs::write(path, data).unwrap();
         }
         return;
     }

@@ -443,3 +443,83 @@ fn explicit_timestamps_extract_only_requested_candidate_frames() {
         .all(|frame| frame["path"].as_str().unwrap().contains("frame_at_")));
     let _ = fs::remove_dir_all(directory);
 }
+
+fn run_captions_only(scenario: &str) -> (Output, PathBuf) {
+    let directory = temporary_directory();
+    let result = Command::new(env!("CARGO_BIN_EXE_watch-short-videos"))
+        .args([
+            "extract",
+            "https://www.youtube.com/watch?v=captions-fixture",
+            "--analysis",
+            "captions",
+            "--output",
+        ])
+        .arg(directory.join("cache"))
+        .env("PATH", "")
+        .env(
+            "WATCH_SHORT_VIDEOS_YT_DLP",
+            env!("CARGO_BIN_EXE_fixture-tool"),
+        )
+        .env("WATCH_SHORT_VIDEOS_FFMPEG", directory.join("missing"))
+        .env("WATCH_SHORT_VIDEOS_FFPROBE", directory.join("missing"))
+        .env("WATCH_SHORT_VIDEOS_WHISPER", directory.join("missing"))
+        .env("WSV_FIXTURE_NO_MEDIA", directory.join("media-called"))
+        .env("WSV_FIXTURE_CAPTIONS", scenario)
+        .output()
+        .unwrap();
+    assert!(!directory.join("media-called").exists());
+    (result, directory)
+}
+
+#[test]
+fn captions_only_keeps_long_video_timestamps_without_media_tools() {
+    let (result, directory) = run_captions_only("long");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let manifest_path = PathBuf::from(String::from_utf8(result.stdout).unwrap().trim());
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    assert_eq!(manifest["analysis"], "captions");
+    assert_eq!(manifest["platform"], "youtube");
+    assert!(manifest["video_path"].is_null());
+    assert!(manifest["duration_seconds"].is_null());
+    assert!(manifest["audio_transcript"].is_null());
+    assert!(manifest["frames"].as_array().unwrap().is_empty());
+    assert_eq!(manifest["captions"]["source"], "creator");
+    assert_eq!(manifest["captions"]["language"], "en");
+    assert_eq!(
+        manifest["captions"]["cues"],
+        serde_json::json!([
+            {"start_seconds": 4.1, "end_seconds": 5.5, "text": "Opening caption."},
+            {"start_seconds": 1342.15, "end_seconds": 1345.5, "text": "The closing caption & timing."}
+        ])
+    );
+    assert_eq!(
+        fs::read_dir(manifest_path.parent().unwrap())
+            .unwrap()
+            .count(),
+        1
+    );
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn captions_only_reports_missing_and_rate_limited_tracks_without_falling_back() {
+    for (scenario, expected) in [
+        ("none", "No usable WebVTT captions"),
+        ("rate-limited", "HTTP Error 429"),
+    ] {
+        let (result, directory) = run_captions_only(scenario);
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains(expected), "{stderr}");
+        let cache = directory.join("cache");
+        let folder = fs::read_dir(cache).unwrap().next().unwrap().unwrap().path();
+        assert_eq!(fs::read_dir(folder).unwrap().count(), 0);
+        fs::remove_dir_all(directory).unwrap();
+    }
+}

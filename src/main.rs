@@ -255,7 +255,59 @@ fn arg(value: &str) -> String {
     value.to_owned()
 }
 
-fn caption_from_directory(directory: &Path, source: &str) -> Option<Transcript> {
+// YouTube ASR often repeats the preceding display line and inserts 10 ms
+// bridge cues. Keep newly displayed lines; leave regular WebVTT unchanged.
+fn parse_youtube_automatic_vtt(data: &str) -> Vec<Cue> {
+    let normalized = data.replace("\r\n", "\n");
+    if !normalized.contains("align:start position:0%")
+        || !normalized.split('<').skip(1).any(|part| {
+            part.split_once('>')
+                .is_some_and(|(tag, _)| parse_time(tag).is_some())
+        })
+    {
+        return parse_vtt(data);
+    }
+    let mut cues = Vec::new();
+    let mut previous_line = String::new();
+    let mut previous_end = -1.0;
+    for block in normalized.split("\n\n") {
+        let lines: Vec<_> = block.lines().collect();
+        let Some(mut cue) = parse_vtt_block(&lines) else {
+            continue;
+        };
+        let mut display: Vec<_> = lines
+            .iter()
+            .skip_while(|line| !line.contains("-->"))
+            .skip(1)
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| (line, strip_tags(line)))
+            .filter(|(_, text)| !text.is_empty())
+            .collect();
+        if (cue.start - previous_end).abs() <= 0.025
+            && (display.len() > 1 || cue.end - cue.start <= 0.025)
+            && display
+                .first()
+                .is_some_and(|(raw, text)| *text == previous_line && !raw.contains('<'))
+        {
+            display.remove(0);
+        }
+        previous_end = cue.end;
+        if let Some((_, last)) = display.last() {
+            previous_line.clone_from(last);
+        } else {
+            continue;
+        }
+        cue.text = display
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect::<Vec<_>>()
+            .join(" ");
+        cues.push(cue);
+    }
+    cues
+}
+
+fn caption_from_directory(directory: &Path, source: &str, youtube: bool) -> Option<Transcript> {
     let mut paths = fs::read_dir(directory)
         .ok()?
         .filter_map(Result::ok)
@@ -271,7 +323,11 @@ fn caption_from_directory(directory: &Path, source: &str) -> Option<Transcript> 
             .last()?
             .to_owned();
         let data = fs::read_to_string(&path).ok()?;
-        let cues = parse_vtt(&data);
+        let cues = if youtube && source == "automatic" {
+            parse_youtube_automatic_vtt(&data)
+        } else {
+            parse_vtt(&data)
+        };
         if !cues.is_empty() {
             return Some(Transcript {
                 source: source.to_owned(),
@@ -294,6 +350,8 @@ fn caption_info_timeout(url: &str, timeout: Duration) -> Result<Value, String> {
             arg("--ignore-config"),
             arg("--no-playlist"),
             arg("--no-cache-dir"),
+            arg("--skip-download"),
+            arg("--ignore-no-formats-error"),
             arg("--dump-single-json"),
             arg("--"),
             arg(url),
@@ -352,9 +410,23 @@ fn caption_summary(info: Option<&Value>) -> Value {
     })
 }
 
+fn transcript_json(transcript: Option<&Transcript>) -> Value {
+    let Some(transcript) = transcript else {
+        return Value::Null;
+    };
+    json!({
+        "source": transcript.source,
+        "language": transcript.language,
+        "cues": transcript.cues.iter().map(|cue| json!({
+            "start_seconds": cue.start, "end_seconds": cue.end, "text": cue.text
+        })).collect::<Vec<_>>()
+    })
+}
+
 fn captions(url: &str, scratch: &Path) -> Result<Option<Transcript>, String> {
     let info = caption_info(url)?;
     let media_language = info.get("language").and_then(Value::as_str).unwrap_or("");
+    let mut download_error = None;
     for (field, flag, source) in [
         ("subtitles", "--write-subs", "creator"),
         ("automatic_captions", "--write-auto-subs", "automatic"),
@@ -385,6 +457,7 @@ fn captions(url: &str, scratch: &Path) -> Result<Option<Transcript>, String> {
                 arg("--no-playlist"),
                 arg("--no-cache-dir"),
                 arg("--skip-download"),
+                arg("--ignore-no-formats-error"),
                 arg(flag),
                 arg("--sub-langs"),
                 arg(&language),
@@ -395,14 +468,27 @@ fn captions(url: &str, scratch: &Path) -> Result<Option<Transcript>, String> {
                 arg("--"),
                 arg(url),
             ];
-            if output_timeout("yt-dlp", &args, remaining, "while retrieving captions").is_ok() {
-                if let Some(transcript) = caption_from_directory(&directory, source) {
-                    return Ok(Some(transcript));
+            match output_timeout("yt-dlp", &args, remaining, "while retrieving captions") {
+                Ok(_) => {
+                    if let Some(transcript) = caption_from_directory(
+                        &directory,
+                        source,
+                        platform(url).ok() == Some("youtube"),
+                    ) {
+                        return Ok(Some(transcript));
+                    }
+                }
+                Err(error) if error.contains("HTTP Error 429") => return Err(error),
+                Err(error) => {
+                    download_error.get_or_insert(error);
                 }
             }
         }
     }
-    Ok(None)
+    match download_error {
+        Some(error) => Err(error),
+        None => Ok(None),
+    }
 }
 
 fn scan_caption_cues(url: &str, scratch: &Path) -> (Value, Option<Transcript>, bool) {
@@ -462,7 +548,11 @@ fn scan_caption_cues(url: &str, scratch: &Path) -> (Value, Option<Transcript>, b
             )
             .is_ok()
             {
-                if let Some(transcript) = caption_from_directory(&directory, source) {
+                if let Some(transcript) = caption_from_directory(
+                    &directory,
+                    source,
+                    platform(url).ok() == Some("youtube"),
+                ) {
                     return (summary, Some(transcript), false);
                 }
             }
@@ -943,6 +1033,50 @@ fn scan_report(
     })
 }
 
+fn extract_captions(
+    url: &str,
+    platform: &str,
+    mode: &str,
+    folder: &Path,
+) -> Result<PathBuf, String> {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let scratch = folder.join(format!("captions-tmp-{}-{nonce}", std::process::id()));
+    fs::create_dir(&scratch).map_err(|error| error.to_string())?;
+    let result = (|| {
+        let transcript = captions(url, &scratch)
+            .map_err(|error| format!("Could not retrieve captions. {error}"))?
+            .ok_or("No usable WebVTT captions were available; captions mode does not transcribe audio.")?;
+        let manifest = json!({
+            "source_url": url,
+            "platform": platform,
+            "mode": mode,
+            "analysis": "captions",
+            "duration_seconds": null,
+            "video_path": null,
+            "frames": [],
+            "audio_transcript": null,
+            "captions": transcript_json(Some(&transcript)),
+            "limitations": ["Only published captions were inspected. Audio and visuals were not analyzed."]
+        });
+        let name = format!("context-captions-{mode}.json");
+        let path = folder.join(&name);
+        let staged = scratch.join(name);
+        fs::write(
+            &staged,
+            serde_json::to_vec_pretty(&manifest).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| format!("Could not write caption manifest. {error}"))?;
+        fs::rename(staged, &path)
+            .map_err(|error| format!("Could not commit caption manifest. {error}"))?;
+        Ok(path)
+    })();
+    let _ = fs::remove_dir_all(&scratch);
+    result
+}
+
 fn execute(
     url: &str,
     mode: &str,
@@ -951,8 +1085,10 @@ fn execute(
     timestamps: Option<&[f64]>,
 ) -> Result<PathBuf, String> {
     let platform = platform(url)?;
-    if !["scan", "combined", "transcript", "visual"].contains(&analysis) {
-        return Err("--analysis must be scan, combined, transcript, or visual".to_owned());
+    if !["scan", "captions", "combined", "transcript", "visual"].contains(&analysis) {
+        return Err(
+            "--analysis must be scan, captions, combined, transcript, or visual".to_owned(),
+        );
     }
     if !["fast", "full"].contains(&mode) {
         return Err("--mode must be fast or full".to_owned());
@@ -960,7 +1096,12 @@ fn execute(
     if timestamps.is_some() && !["visual", "combined"].contains(&analysis) {
         return Err("--timestamps can be used only with visual or combined analysis".to_owned());
     }
-    for program in ["yt-dlp", "ffmpeg", "ffprobe"] {
+    let required: &[&str] = if analysis == "captions" {
+        &["yt-dlp"]
+    } else {
+        &["yt-dlp", "ffmpeg", "ffprobe"]
+    };
+    for program in required {
         if executable(program).is_none() {
             return Err(format!("Install {program} and make it available on PATH"));
         }
@@ -978,6 +1119,9 @@ fn execute(
         .unwrap_or_else(|_| output_dir.to_path_buf())
         .join(cache_key);
     fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+    if analysis == "captions" {
+        return extract_captions(url, platform, mode, &folder);
+    }
     let result = (|| {
         let valid_extensions = [
             "mp4", "webm", "mkv", "mov", "flv", "3gp", "ts", "avi", "m4v",
@@ -1139,18 +1283,6 @@ fn execute(
                     }
                 }
             }
-            let transcript_json = |transcript: Option<&Transcript>| -> Value {
-                let Some(transcript) = transcript else {
-                    return Value::Null;
-                };
-                json!({
-                    "source": transcript.source,
-                    "language": transcript.language,
-                    "cues": transcript.cues.iter().map(|cue| json!({
-                        "start_seconds": cue.start, "end_seconds": cue.end, "text": cue.text
-                    })).collect::<Vec<_>>()
-                })
-            };
             let manifest = json!({
                 "source_url": url, "platform": platform, "mode": mode, "analysis": analysis,
                 "duration_seconds": duration, "video_path": video,
@@ -1254,7 +1386,7 @@ fn parse_args(
     args: &[String],
 ) -> Result<(String, String, String, PathBuf, Option<Vec<f64>>), String> {
     if args.len() < 2 || args[1] != "extract" {
-        return Err("Usage: watch-short-videos extract URL [--analysis scan|combined|transcript|visual] [--mode fast|full] [--timestamps SEC,SEC,...] [--output DIR]".to_owned());
+        return Err("Usage: watch-short-videos extract URL [--analysis scan|captions|combined|transcript|visual] [--mode fast|full] [--timestamps SEC,SEC,...] [--output DIR]".to_owned());
     }
     let mut url = None;
     let mut mode = "fast".to_owned();
@@ -1295,7 +1427,7 @@ fn parse_args(
 fn main() {
     let args = env::args().collect::<Vec<_>>();
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-        println!("Usage: watch-short-videos extract URL [--analysis scan|combined|transcript|visual] [--mode fast|full] [--timestamps SEC,SEC,...] [--output DIR]\n\nScan reports ranked local media moments without transcribing or exporting frames. Extraction uses local yt-dlp, FFmpeg, ffprobe, and optional local Whisper.");
+        println!("Usage: watch-short-videos extract URL [--analysis scan|captions|combined|transcript|visual] [--mode fast|full] [--timestamps SEC,SEC,...] [--output DIR]\n\nCaptions retrieves published WebVTT without downloading video or using FFmpeg or Whisper. Scan reports ranked local media moments without transcribing or exporting frames.");
         return;
     }
     match parse_args(&args).and_then(|(url, mode, analysis, output, timestamps)| {
@@ -1371,6 +1503,32 @@ mod tests {
         );
         assert_eq!(cues.len(), 1);
         assert_eq!(cues[0].text, "Hello ©\u{200e} 👋 & goodbye");
+    }
+
+    #[test]
+    fn youtube_rolling_captions_keep_new_lines_and_real_repetitions() {
+        let data = concat!(
+            "WEBVTT\n\n",
+            "00:04.000 --> 00:05.000 align:start position:0%\n \nHello<00:04.100><c> world.</c>\n\n",
+            "00:05.000 --> 00:05.010 align:start position:0%\nHello world.\n \n\n",
+            "00:05.010 --> 00:07.000 align:start position:0%\nHello world.\nHere<00:05.250><c> we</c><00:05.500><c> go.</c>\n\n",
+            "00:07.000 --> 00:08.000 align:start position:0%\nHere we go.\nHere we go.\n\n",
+            "00:08.010 --> 00:09.000 align:start position:0%\n \n[music]\n",
+        );
+        let cues = parse_youtube_automatic_vtt(data);
+        assert_eq!(
+            cues.iter()
+                .map(|cue| (cue.start, cue.text.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (4.0, "Hello world."),
+                (5.01, "Here we go."),
+                (7.0, "Here we go."),
+                (8.01, "[music]")
+            ]
+        );
+        let plain = "WEBVTT\n\n00:00.000 --> 00:01.000\nPlain caption.\n";
+        assert_eq!(parse_youtube_automatic_vtt(plain), parse_vtt(plain));
     }
 
     #[test]
