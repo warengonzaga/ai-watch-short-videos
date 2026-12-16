@@ -1,8 +1,8 @@
-# AI Watch Short Videos
+# AI Watch Shorts Video
 
-![AI Watch Short Videos banner — A plugin that lets your AI watch short videos.](<assets/ai-watch-short-videos-banner.svg>)
+![AI Watch Shorts Video banner — A plugin that lets your AI watch short videos.](<assets/ai-watch-short-videos-banner.svg>)
 <!-- Created with GitHub Repo Banner by Waren Gonzaga: https://ghrb.waren.build -->
-<!-- Generator URL: https://ghrb.waren.build/render/banner?header=AI+Watch+Short+Videos&subheader=A+plugin+that+lets+your+AI+watch+short+videos.&bg=101E35-244872&color=F6FAFF&subheadercolor=C5DCFF&headerfont=Inter&subheaderfont=Inter&stats=false&support=true&watermarkpos=bottom-right -->
+<!-- Generator URL: https://ghrb.waren.build/render/banner?header=AI+Watch+Shorts+Video&subheader=A+plugin+that+lets+your+AI+watch+short+videos.&bg=101E35-244872&color=F6FAFF&subheadercolor=C5DCFF&headerfont=Inter&subheaderfont=Inter&stats=false&support=true&watermarkpos=bottom-right -->
 
 A plugin that lets your AI watch short videos. It scans audio and visuals locally, then returns timestamped context for an AI agent.
 
@@ -20,7 +20,7 @@ Install stable Rust and Cargo, [`yt-dlp`](https://github.com/yt-dlp/yt-dlp#insta
 Register the marketplace and install the plugin in Codex:
 
 ```sh
-codex plugin marketplace add warengonzaga/ai-watch-short-videos
+codex plugin marketplace add warengonzaga/ai-watch-shorts-video
 codex plugin add watch-short-videos@wgtechlabs-video-tools
 ```
 
@@ -30,7 +30,7 @@ For local speech-to-text, install [OpenAI Whisper](https://github.com/openai/whi
 
 In a new Codex chat, ask the agent to inspect a video you are authorized to access:
 
-> Use AI Watch Short Videos to inspect `<VIDEO_URL>`. Scan first, then summarize the relevant moments with timestamps.
+> Use AI Watch Shorts Video to inspect `<VIDEO_URL>`. Scan first, then summarize the relevant moments with timestamps.
 
 The scan returns compact JSON with duration, stream and caption availability, and ranked timestamp candidates. It does not include transcript text or image frames. The agent can use the results to choose transcript, visual, or combined analysis.
 
@@ -86,7 +86,7 @@ The **Release** workflow runs on pushes to `main`. It uses Clean Commit messages
 If the workflow pushed a tag but failed to create the release, verify that the tag points to the intended commit and no release exists for it. Substitute that existing tag for `v0.2.0`:
 
 ```sh
-gh release create v0.2.0 --repo warengonzaga/ai-watch-short-videos --verify-tag --generate-notes
+gh release create v0.2.0 --repo warengonzaga/ai-watch-shorts-video --verify-tag --generate-notes
 ```
 
 The [GitHub CLI](https://cli.github.com/manual/gh_release_create) verifies the remote tag and generates release notes without creating or moving the tag.
@@ -97,7 +97,7 @@ Branch from `dev` and open pull requests against `dev`. Follow [Clean Commit](ht
 
 ## 🐛 Issues & Support
 
-Search or open an [issue](https://github.com/warengonzaga/ai-watch-short-videos/issues). Include your platform, `yt-dlp` version, and the error message. Share only public sample links you are authorized to share.
+Search or open an [issue](https://github.com/warengonzaga/ai-watch-shorts-video/issues). Include your platform, `yt-dlp` version, and the error message. Share only public sample links you are authorized to share.
 
 ## 📄 License
 
@@ -105,4 +105,4 @@ Licensed under the [MIT License](LICENSE).
 
 ## 👥 Authors & Contributors
 
-Maintained by [Waren Gonzaga](https://github.com/warengonzaga) under [WG Technology Labs](https://github.com/wgtechlabs). See the [contributors](https://github.com/warengonzaga/ai-watch-short-videos/graphs/contributors).
+Maintained by [Waren Gonzaga](https://github.com/warengonzaga) under [WG Technology Labs](https://github.com/wgtechlabs). See the [contributors](https://github.com/warengonzaga/ai-watch-shorts-video/graphs/contributors).
