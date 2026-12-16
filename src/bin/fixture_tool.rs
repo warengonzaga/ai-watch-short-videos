@@ -66,22 +66,56 @@ fn main() {
     if args.iter().any(|arg| arg == "-frames:v") {
         if args.contains(&"rawvideo".to_owned()) {
             let visual = env::var("WSV_FIXTURE_VISUAL").unwrap_or_else(|_| "static".to_owned());
+            let count = args
+                .iter()
+                .position(|arg| arg == "-frames:v")
+                .and_then(|index| args.get(index + 1))
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(1);
             let time = args
                 .iter()
                 .position(|arg| arg == "-ss")
                 .and_then(|i| args.get(i + 1))
                 .and_then(|value| value.parse::<f64>().ok())
                 .unwrap_or(0.0);
-            let step = (time * 2.0).floor() as u8;
-            let value = if visual == "changing" {
-                40u8.saturating_add(step.saturating_mul(60))
-            } else {
-                80
-            };
-            io::stdout().write_all(&vec![value; 64 * 36]).unwrap();
+            for index in 0..count {
+                let value = if visual == "changing" {
+                    if args.iter().any(|arg| arg == "-ss") {
+                        40u8.saturating_add((time * 2.0).floor() as u8 * 60)
+                    } else if (index / 2) % 2 == 0 {
+                        40
+                    } else {
+                        180
+                    }
+                } else {
+                    80
+                };
+                io::stdout().write_all(&vec![value; 64 * 36]).unwrap();
+            }
             return;
         }
         fs::write(args.last().unwrap(), b"\xff\xd8fixture-jpeg").unwrap();
+        return;
+    }
+    if args.contains(&"--list-langs".to_owned()) {
+        println!("List of available languages in \"fixture\":\neng\nosd");
+        return;
+    }
+    if args.contains(&"stdout".to_owned()) {
+        let index = args
+            .first()
+            .and_then(|path| path.rsplit("ocr-frame-").next())
+            .and_then(|suffix| suffix.split('.').next())
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(0);
+        let sequence = env::var("WSV_FIXTURE_OCR_SEQUENCE").unwrap_or_default();
+        let text = sequence
+            .split("|||")
+            .filter(|item| !item.is_empty())
+            .collect::<Vec<_>>();
+        if let Some(item) = text.get(index).or_else(|| text.last()) {
+            println!("{item}");
+        }
         return;
     }
     if args.contains(&"s16le".to_owned()) {
