@@ -41,8 +41,13 @@ fn run_mode_case(analysis: &str, mode: &str, captions: &str, audio: &str) -> (Ou
         .env("WATCH_SHORT_VIDEOS_FFPROBE", fixture)
         .env("WATCH_SHORT_VIDEOS_FFMPEG", fixture)
         .env("WATCH_SHORT_VIDEOS_WHISPER", fixture)
+        .env("WATCH_SHORT_VIDEOS_TESSERACT", fixture)
         .env("WSV_FIXTURE_CAPTIONS", captions)
         .env("WSV_FIXTURE_AUDIO", audio)
+        .env(
+            "WSV_FIXTURE_OCR_SEQUENCE",
+            "TITLE\nSCREEN ONLY: opening|||TITLE\nSCREEN ONLY: opening|||TITLE\nSCREEN ONLY: phase one|||TITLE\nSCREEN ONLY: phase one|||TITLE\nSCREEN ONLY: phase two|||TITLE\nSCREEN ONLY: phase two|||TITLE\nSCREEN ONLY: phase two|||TITLE\nSCREEN ONLY: phase two",
+        )
         .output()
         .unwrap();
     (result, directory)
@@ -98,12 +103,75 @@ fn run_selected_frames_case(timestamps: &str) -> (Output, PathBuf) {
             "visual",
             "--timestamps",
             timestamps,
+            "--include-frames",
             "--output",
         ])
         .arg(&output)
         .env("WATCH_SHORT_VIDEOS_YT_DLP", fixture)
         .env("WATCH_SHORT_VIDEOS_FFPROBE", fixture)
         .env("WATCH_SHORT_VIDEOS_FFMPEG", fixture)
+        .env("WATCH_SHORT_VIDEOS_TESSERACT", fixture)
+        .env("WSV_FIXTURE_OCR_SEQUENCE", "SELECTED TEXT")
+        .output()
+        .unwrap();
+    (result, directory)
+}
+
+fn run_visual_without_tesseract(include_frames: bool) -> (Output, PathBuf) {
+    let directory = temporary_directory();
+    let output = directory.join("cache");
+    let fixture = env!("CARGO_BIN_EXE_fixture-tool");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_watch-short-videos"));
+    command
+        .args([
+            "extract",
+            "https://www.facebook.com/reel/no-tesseract",
+            "--analysis",
+            "visual",
+            "--output",
+        ])
+        .arg(&output);
+    if include_frames {
+        command.arg("--include-frames");
+    }
+    let result = command
+        .env("WATCH_SHORT_VIDEOS_YT_DLP", fixture)
+        .env("WATCH_SHORT_VIDEOS_FFPROBE", fixture)
+        .env("WATCH_SHORT_VIDEOS_FFMPEG", fixture)
+        .env(
+            "WATCH_SHORT_VIDEOS_TESSERACT",
+            directory.join("missing-tesseract"),
+        )
+        .env("WSV_FIXTURE_VIDEO", "present")
+        .output()
+        .unwrap();
+    (result, directory)
+}
+
+fn run_combined_without_whisper() -> (Output, PathBuf) {
+    let directory = temporary_directory();
+    let output = directory.join("cache");
+    let fixture = env!("CARGO_BIN_EXE_fixture-tool");
+    let result = Command::new(env!("CARGO_BIN_EXE_watch-short-videos"))
+        .args([
+            "extract",
+            "https://www.facebook.com/reel/no-whisper",
+            "--analysis",
+            "combined",
+            "--output",
+        ])
+        .arg(&output)
+        .env("WATCH_SHORT_VIDEOS_YT_DLP", fixture)
+        .env("WATCH_SHORT_VIDEOS_FFPROBE", fixture)
+        .env("WATCH_SHORT_VIDEOS_FFMPEG", fixture)
+        .env("WATCH_SHORT_VIDEOS_TESSERACT", fixture)
+        .env(
+            "WATCH_SHORT_VIDEOS_WHISPER",
+            directory.join("missing-whisper"),
+        )
+        .env("WSV_FIXTURE_CAPTIONS", "none")
+        .env("WSV_FIXTURE_AUDIO", "present")
+        .env("WSV_FIXTURE_OCR_SEQUENCE", "SCREEN TEXT")
         .output()
         .unwrap();
     (result, directory)
@@ -172,7 +240,7 @@ fn entry_point_falls_back_to_timestamped_local_transcription_without_frames() {
 }
 
 #[test]
-fn entry_point_preserves_visual_and_combined_modes() {
+fn visual_and_combined_return_text_without_images_by_default() {
     let (visual, visual_dir) = run_analysis_case("visual", "creator", "present");
     assert!(
         visual.status.success(),
@@ -184,7 +252,30 @@ fn entry_point_preserves_visual_and_combined_modes() {
     let visual_manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(visual_path).unwrap()).unwrap();
     assert_eq!(visual_manifest["analysis"], "visual");
-    assert_eq!(visual_manifest["frames"].as_array().unwrap().len(), 8);
+    assert!(visual_manifest["frames"].as_array().unwrap().is_empty());
+    assert_eq!(
+        visual_manifest["on_screen_text"]["source"],
+        "tesseract-local"
+    );
+    assert_eq!(
+        visual_manifest["on_screen_text"]["cues"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        visual_manifest["on_screen_text"]["cues"][0]["text"],
+        "TITLE\nSCREEN ONLY: opening"
+    );
+    assert_eq!(
+        visual_manifest["on_screen_text"]["cues"][1]["text"],
+        "SCREEN ONLY: phase one"
+    );
+    assert_eq!(
+        visual_manifest["on_screen_text"]["cues"][2]["text"],
+        "SCREEN ONLY: phase two"
+    );
     assert!(visual_manifest["captions"].is_null());
     assert!(visual_manifest["audio_transcript"].is_null());
     let _ = fs::remove_dir_all(visual_dir);
@@ -199,7 +290,13 @@ fn entry_point_preserves_visual_and_combined_modes() {
     assert!(full_path.ends_with("context-visual-full.json"));
     let full_manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(full_path).unwrap()).unwrap();
-    assert_eq!(full_manifest["frames"].as_array().unwrap().len(), 24);
+    assert!(full_manifest["frames"].as_array().unwrap().is_empty());
+    assert!(
+        full_manifest["on_screen_text"]["sampled_frame_count"]
+            .as_u64()
+            .unwrap()
+            <= 24
+    );
     let _ = fs::remove_dir_all(full_dir);
 
     let (combined, combined_dir) = run_analysis_case("combined", "none", "present");
@@ -214,11 +311,108 @@ fn entry_point_preserves_visual_and_combined_modes() {
         .to_owned();
     assert!(combined_path.ends_with("context-fast.json"));
     let combined_manifest: serde_json::Value =
-        serde_json::from_slice(&fs::read(combined_path).unwrap()).unwrap();
+        serde_json::from_slice(&fs::read(&combined_path).unwrap()).unwrap();
     assert_eq!(combined_manifest["analysis"], "combined");
-    assert_eq!(combined_manifest["frames"].as_array().unwrap().len(), 8);
+    assert!(combined_manifest["frames"].as_array().unwrap().is_empty());
     assert_eq!(combined_manifest["audio_transcript"]["language"], "tl");
+    assert_eq!(
+        combined_manifest["speech"]["cues_field"],
+        "audio_transcript"
+    );
+    assert_eq!(
+        combined_manifest["on_screen_text"]["cues"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        combined_manifest["on_screen_text"]["images_included"],
+        false
+    );
+    let exported_images = fs::read_dir(PathBuf::from(&combined_path).parent().unwrap())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .path()
+                .extension()
+                .is_some_and(|extension| extension == "jpg")
+        })
+        .count();
+    assert_eq!(
+        exported_images, 0,
+        "default combined mode exported image files"
+    );
     let _ = fs::remove_dir_all(combined_dir);
+}
+
+#[test]
+fn visual_reports_missing_ocr_dependency_instead_of_empty_success() {
+    let (result, directory) = run_visual_without_tesseract(false);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let path = String::from_utf8(result.stdout).unwrap().trim().to_owned();
+    let manifest: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(manifest["on_screen_text"]["status"], "unavailable");
+    assert!(manifest["on_screen_text"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("Tesseract OCR is not installed"));
+    assert!(manifest["limitations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item
+            .as_str()
+            .unwrap_or("")
+            .contains("On-screen text is unavailable")));
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn explicit_frame_request_keeps_images_available_without_ocr() {
+    let (result, directory) = run_visual_without_tesseract(true);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let path = String::from_utf8(result.stdout).unwrap().trim().to_owned();
+    let manifest: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(manifest["on_screen_text"]["status"], "unavailable");
+    assert_eq!(manifest["on_screen_text"]["images_included"], true);
+    assert!(!manifest["frames"].as_array().unwrap().is_empty());
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn combined_reports_missing_local_speech_dependency_with_ocr_result() {
+    let (result, directory) = run_combined_without_whisper();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let path = String::from_utf8(result.stdout).unwrap().trim().to_owned();
+    let manifest: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(
+        manifest["speech"]["status"],
+        "unavailable_missing_local_whisper"
+    );
+    assert_eq!(manifest["on_screen_text"]["status"], "available");
+    assert!(manifest["limitations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item
+            .as_str()
+            .unwrap_or("")
+            .contains("local Whisper is not installed")));
+    let _ = fs::remove_dir_all(directory);
 }
 
 #[test]
@@ -237,7 +431,8 @@ fn entry_point_reports_no_audio_when_captions_and_audio_are_missing() {
         .as_array()
         .unwrap()
         .iter()
-        .any(|item| item == "The video has no audio stream to transcribe."));
+        .any(|item| item.as_str().unwrap_or("").contains("no audio stream")));
+    assert_eq!(manifest["speech"]["status"], "unavailable_no_audio_stream");
     assert!(manifest["audio_transcript"].is_null());
     let _ = fs::remove_dir_all(directory);
 }
@@ -440,7 +635,7 @@ fn explicit_timestamps_extract_only_requested_candidate_frames() {
     assert_eq!(frames[1]["timestamp_seconds"], 1.5);
     assert!(frames
         .iter()
-        .all(|frame| frame["path"].as_str().unwrap().contains("frame_at_")));
+        .all(|frame| frame["path"].as_str().unwrap().contains("ocr_frame_")));
     let _ = fs::remove_dir_all(directory);
 }
 

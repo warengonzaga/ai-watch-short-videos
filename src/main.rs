@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::io::Read;
@@ -158,6 +159,10 @@ fn executable(program: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+fn executable_available(program: &str) -> bool {
+    executable(program).is_some_and(|path| path.is_file())
 }
 
 fn output_timeout(
@@ -700,10 +705,20 @@ fn presence_name(value: Option<bool>) -> &'static str {
     }
 }
 
+const OCR_WIDTH: usize = 64;
+const OCR_HEIGHT: usize = 36;
+const OCR_CHANGE_THRESHOLD: f64 = 0.08;
+
+fn normalized_pixel_difference(left: &[u8], right: &[u8]) -> f64 {
+    left.iter()
+        .zip(right)
+        .map(|(left, right)| (*left as i32 - *right as i32).unsigned_abs() as f64)
+        .sum::<f64>()
+        / (left.len() as f64 * 255.0)
+}
+
 fn low_resolution_visual_scan(video: &Path, duration: f64) -> Result<Value, String> {
-    const WIDTH: usize = 64;
-    const HEIGHT: usize = 36;
-    const PIXEL_COUNT: usize = WIDTH * HEIGHT;
+    const PIXEL_COUNT: usize = OCR_WIDTH * OCR_HEIGHT;
     const SAMPLE_COUNT: usize = 4;
     let mut samples: Vec<(f64, Vec<u8>)> = Vec::new();
     for index in 0..SAMPLE_COUNT {
@@ -712,7 +727,7 @@ fn low_resolution_visual_scan(video: &Path, duration: f64) -> Result<Value, Stri
             arg("-hide_banner"), arg("-loglevel"), arg("error"), arg("-ss"),
             format!("{timestamp:.3}"), arg("-i"), video.to_string_lossy().into_owned(),
             arg("-frames:v"), arg("1"), arg("-vf"),
-            arg("scale=64:36:force_original_aspect_ratio=decrease,pad=64:36:(ow-iw)/2:(oh-ih)/2,format=gray"),
+            format!("scale={OCR_WIDTH}:{OCR_HEIGHT}:force_original_aspect_ratio=decrease,pad={OCR_WIDTH}:{OCR_HEIGHT}:(ow-iw)/2:(oh-ih)/2,format=gray"),
             arg("-f"), arg("rawvideo"), arg("pipe:1"),
         ];
         let output = output_timeout(
@@ -736,13 +751,7 @@ fn low_resolution_visual_scan(video: &Path, duration: f64) -> Result<Value, Stri
     let mut differences = Vec::new();
     let mut strong_change_times = Vec::new();
     for pair in samples.windows(2) {
-        let score = pair[0]
-            .1
-            .iter()
-            .zip(&pair[1].1)
-            .map(|(left, right)| (*left as i32 - *right as i32).unsigned_abs() as f64)
-            .sum::<f64>()
-            / (PIXEL_COUNT as f64 * 255.0);
+        let score = normalized_pixel_difference(&pair[0].1, &pair[1].1);
         let score = (score * 1000.0).round() / 1000.0;
         differences.push(score);
         if score >= 0.10 {
@@ -820,6 +829,247 @@ fn low_resolution_visual_scan(video: &Path, duration: f64) -> Result<Value, Stri
         "on_screen_text": "not_assessed",
         "visual_semantics": "not_assessed"
     }))
+}
+
+fn ocr_text_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|line| !line.is_empty())
+        .collect()
+}
+
+fn normalized_ocr_line(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn changed_screen_lines(previous: &[String], current: &[String]) -> Vec<String> {
+    let previous: HashSet<_> = previous
+        .iter()
+        .map(|line| normalized_ocr_line(line))
+        .filter(|line| !line.is_empty())
+        .collect();
+    let mut seen = HashSet::new();
+    current
+        .iter()
+        .filter(|line| {
+            let normalized = normalized_ocr_line(line);
+            !normalized.is_empty() && !previous.contains(&normalized) && seen.insert(normalized)
+        })
+        .cloned()
+        .collect()
+}
+
+fn selected_text_timestamps(video: &Path, duration: f64, mode: &str) -> Result<Vec<f64>, String> {
+    const PIXELS_PER_FRAME: usize = OCR_WIDTH * OCR_HEIGHT;
+    let budget = if mode == "full" { 24 } else { 8 };
+    let sample_count = (budget * 4).clamp(16, 72);
+    let fps = sample_count as f64 / duration;
+    let filter = format!(
+        "fps={fps:.8},scale={OCR_WIDTH}:{OCR_HEIGHT}:force_original_aspect_ratio=decrease,pad={OCR_WIDTH}:{OCR_HEIGHT}:(ow-iw)/2:(oh-ih)/2,format=gray"
+    );
+    let output = output_timeout(
+        "ffmpeg",
+        &[
+            arg("-hide_banner"),
+            arg("-loglevel"),
+            arg("error"),
+            arg("-i"),
+            video.to_string_lossy().into_owned(),
+            arg("-vf"),
+            filter,
+            arg("-frames:v"),
+            sample_count.to_string(),
+            arg("-f"),
+            arg("rawvideo"),
+            arg("-pix_fmt"),
+            arg("gray"),
+            arg("pipe:1"),
+        ],
+        Duration::from_secs(60),
+        "while selecting OCR frames",
+    )?;
+    let samples = output
+        .stdout
+        .chunks_exact(PIXELS_PER_FRAME)
+        .map(<[u8]>::to_vec)
+        .collect::<Vec<_>>();
+    if samples.is_empty() {
+        return Err("Could not sample video frames for on-screen text".to_owned());
+    }
+
+    let step = duration / samples.len() as f64;
+    let differences = samples
+        .windows(2)
+        .map(|pair| normalized_pixel_difference(&pair[0], &pair[1]))
+        .collect::<Vec<_>>();
+    let mut peaks = (1..differences.len().saturating_sub(1))
+        .filter(|index| {
+            differences[*index] >= OCR_CHANGE_THRESHOLD
+                && differences[*index] >= differences[*index - 1]
+                && differences[*index] >= differences[*index + 1]
+        })
+        .map(|index| (index + 1, differences[index]))
+        .collect::<Vec<_>>();
+    peaks.sort_by(|left, right| right.1.total_cmp(&left.1));
+
+    let min_spacing = (duration / (budget * 2) as f64).max(0.15);
+    let mut selected = Vec::new();
+    for (index, _) in peaks {
+        let timestamp = (index as f64 * step).min(duration - f64::EPSILON);
+        if selected
+            .iter()
+            .all(|prior: &f64| (*prior - timestamp).abs() >= min_spacing)
+        {
+            selected.push(timestamp);
+            if selected.len() >= budget / 2 {
+                break;
+            }
+        }
+    }
+    for index in 0..budget {
+        let timestamp =
+            ((index as f64 + 0.5) * duration / budget as f64).min(duration - f64::EPSILON);
+        if selected
+            .iter()
+            .all(|prior| (*prior - timestamp).abs() >= min_spacing)
+        {
+            selected.push(timestamp);
+            if selected.len() == budget {
+                break;
+            }
+        }
+    }
+    selected.sort_by(f64::total_cmp);
+    Ok(selected)
+}
+
+fn tesseract_available() -> Result<(), String> {
+    if !executable_available("tesseract") {
+        return Err(
+            "Tesseract OCR is not installed. Install Tesseract with English language data to read on-screen text."
+                .to_owned(),
+        );
+    }
+    let languages = run_text(
+        "tesseract",
+        &[arg("--list-langs")],
+        "while checking OCR languages",
+    )?;
+    if !languages.lines().any(|language| language.trim() == "eng") {
+        return Err(
+            "Tesseract English language data is missing. Install the eng traineddata package to read on-screen text."
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+fn extract_on_screen_text(
+    video: &Path,
+    duration: f64,
+    mode: &str,
+    timestamps: Option<&[f64]>,
+    include_frames: bool,
+    scratch: &Path,
+    folder: &Path,
+) -> Result<(Value, Vec<Value>), String> {
+    let ocr_issue = tesseract_available().err();
+    if let Some(issue) = ocr_issue.as_ref().filter(|_| !include_frames) {
+        return Err(issue.clone());
+    }
+    let timestamps = match timestamps {
+        Some(timestamps) => timestamps.to_vec(),
+        None => selected_text_timestamps(video, duration, mode)?,
+    };
+    let mut cues = Vec::new();
+    let mut previous_lines = Vec::new();
+    let mut frames = Vec::new();
+    let frame_dir = folder.join(mode);
+    if include_frames {
+        fs::create_dir_all(&frame_dir).map_err(|error| error.to_string())?;
+    }
+    for (index, timestamp) in timestamps.iter().enumerate() {
+        let staged = scratch.join(format!("ocr-frame-{index:02}.jpg"));
+        output_timeout(
+            "ffmpeg",
+            &[
+                arg("-hide_banner"),
+                arg("-loglevel"),
+                arg("error"),
+                arg("-ss"),
+                format!("{timestamp:.3}"),
+                arg("-i"),
+                video.to_string_lossy().into_owned(),
+                arg("-frames:v"),
+                arg("1"),
+                arg("-vf"),
+                arg("scale=960:-2:force_original_aspect_ratio=decrease"),
+                staged.to_string_lossy().into_owned(),
+            ],
+            Duration::from_secs(30),
+            "while extracting an OCR frame",
+        )?;
+        if ocr_issue.is_none() {
+            let text = run_text(
+                "tesseract",
+                &[
+                    staged.to_string_lossy().into_owned(),
+                    arg("stdout"),
+                    arg("--psm"),
+                    arg("6"),
+                    arg("-l"),
+                    arg("eng"),
+                ],
+                "while reading on-screen text",
+            )?;
+            let current_lines = ocr_text_lines(&text);
+            let changed = changed_screen_lines(&previous_lines, &current_lines);
+            if !changed.is_empty() {
+                cues.push(json!({
+                    "timestamp_seconds": (timestamp * 100.0).round() / 100.0,
+                    "text": changed.join("\n")
+                }));
+            }
+            previous_lines = current_lines;
+        }
+
+        if include_frames {
+            let target = frame_dir.join(format!(
+                "ocr_frame_{:010}.jpg",
+                (timestamp * 1000.0).round() as u64
+            ));
+            fs::copy(&staged, &target).map_err(|error| error.to_string())?;
+            frames.push(json!({
+                "timestamp_seconds": (timestamp * 100.0).round() / 100.0,
+                "path": target
+            }));
+        }
+    }
+    let mut report = json!({
+        "status": if ocr_issue.is_some() {
+            "unavailable"
+        } else if cues.is_empty() {
+            "no_text_detected"
+        } else {
+            "available"
+        },
+        "source": "tesseract-local",
+        "language": "eng",
+        "sampling_method": "64x36_grayscale_change_peaks_plus_uniform",
+        "sampling_budget": if mode == "full" { 24 } else { 8 },
+        "change_threshold": OCR_CHANGE_THRESHOLD,
+        "sampled_frame_count": timestamps.len(),
+        "sampled_timestamps_seconds": timestamps.iter().map(|time| (time * 100.0).round() / 100.0).collect::<Vec<_>>(),
+        "cues": cues,
+        "images_included": include_frames
+    });
+    if let Some(issue) = ocr_issue {
+        report["reason"] = json!(issue);
+    }
+    Ok((report, frames))
 }
 
 fn caption_audio_candidates(transcript: &Transcript) -> Value {
@@ -1083,6 +1333,7 @@ fn execute(
     analysis: &str,
     output_dir: &Path,
     timestamps: Option<&[f64]>,
+    include_frames: bool,
 ) -> Result<PathBuf, String> {
     let platform = platform(url)?;
     if !["scan", "captions", "combined", "transcript", "visual"].contains(&analysis) {
@@ -1095,6 +1346,11 @@ fn execute(
     }
     if timestamps.is_some() && !["visual", "combined"].contains(&analysis) {
         return Err("--timestamps can be used only with visual or combined analysis".to_owned());
+    }
+    if include_frames && !["visual", "combined"].contains(&analysis) {
+        return Err(
+            "--include-frames can be used only with visual or combined analysis".to_owned(),
+        );
     }
     let required: &[&str] = if analysis == "captions" {
         &["yt-dlp"]
@@ -1203,90 +1459,103 @@ fn execute(
         let result = (|| {
             let mut frames = Vec::new();
             let mut limitations = Vec::new();
+            let (audio_stream, video_stream) = stream_presence(&video);
+            let mut on_screen_text = Value::Null;
             if analysis != "transcript" {
-                let count = if mode == "fast" { 8 } else { 24 };
-                let sample_times = timestamps.map(|times| times.to_vec()).unwrap_or_else(|| {
-                    (0..count)
-                        .map(|index| (index as f64 + 0.5) * duration / count as f64)
-                        .collect()
-                });
-                let frame_dir = folder.join(mode);
-                fs::create_dir_all(&frame_dir).map_err(|error| error.to_string())?;
-                for (index, timestamp) in sample_times.into_iter().enumerate() {
-                    let filename = if timestamps.is_some() {
-                        format!("frame_at_{:010}.jpg", (timestamp * 1000.0).round() as u64)
-                    } else {
-                        format!("frame_{index:03}.jpg")
-                    };
-                    let target = frame_dir.join(filename);
-                    if !target.is_file() || target.metadata().map(|m| m.len() == 0).unwrap_or(true)
-                    {
-                        let staged = scratch.join(format!("frame_{index:03}.jpg"));
-                        let args = vec![
-                            arg("-hide_banner"),
-                            arg("-loglevel"),
-                            arg("error"),
-                            arg("-ss"),
-                            timestamp.to_string(),
-                            arg("-i"),
-                            video.to_string_lossy().into_owned(),
-                            arg("-frames:v"),
-                            arg("1"),
-                            arg("-vf"),
-                            arg("scale=640:-2"),
-                            staged.to_string_lossy().into_owned(),
-                        ];
-                        output_timeout(
-                            "ffmpeg",
-                            &args,
-                            Duration::from_secs(30),
-                            "while extracting a frame",
-                        )
-                        .map_err(|issue| {
-                            format!("Could not process video frame at {timestamp:.2}s. {issue}")
-                        })?;
-                        if staged.is_file() && staged.metadata().is_ok_and(|m| m.len() > 0) {
-                            fs::rename(&staged, &target).map_err(|error| error.to_string())?;
+                if video_stream == Some(false) {
+                    on_screen_text = json!({
+                        "status": "unavailable_no_video_stream",
+                        "source": "tesseract-local",
+                        "cues": [],
+                        "images_included": false
+                    });
+                    limitations.push(
+                        "On-screen text is unavailable because the media has no video stream."
+                            .to_owned(),
+                    );
+                } else {
+                    match extract_on_screen_text(
+                        &video,
+                        duration,
+                        mode,
+                        timestamps,
+                        include_frames,
+                        &scratch,
+                        &folder,
+                    ) {
+                        Ok((result, extracted_frames)) => {
+                            on_screen_text = result;
+                            frames = extracted_frames;
+                        }
+                        Err(issue) => {
+                            on_screen_text = json!({
+                                "status": "unavailable",
+                                "source": "tesseract-local",
+                                "reason": issue,
+                                "cues": [],
+                                "images_included": false
+                            });
+                            limitations.push(format!("On-screen text is unavailable: {issue}"));
                         }
                     }
-                    if target.is_file() && target.metadata().is_ok_and(|m| m.len() > 0) {
-                        frames.push(json!({"timestamp_seconds": ((timestamp * 100.0).round() / 100.0), "path": target}));
-                    }
                 }
-                if frames.is_empty() {
-                    return Err("Could not extract any images from the video".to_owned());
-                }
-                limitations.push("Uniform sampling may miss rapid changes".to_owned());
             }
 
             let mut caption_result = None;
             let mut audio_transcript = None;
+            let mut speech_status = json!({"status":"not_requested"});
             if analysis != "visual" {
                 match captions(url, &scratch) {
                     Ok(result) => caption_result = result,
-                    Err(_) => limitations.push("Caption retrieval failed".to_owned()),
-                }
-                if caption_result.is_none() {
-                    if !limitations
-                        .iter()
-                        .any(|item| item == "Caption retrieval failed")
-                    {
-                        limitations.push("No supported WebVTT captions were available".to_owned());
+                    Err(issue) => {
+                        limitations.push(format!("Published caption retrieval failed: {issue}"))
                     }
-                    if executable("whisper").is_none() {
-                        limitations.push("Local speech-to-text is unavailable. Install the local Whisper CLI to transcribe audio.".to_owned());
-                    } else {
-                        match local_transcription(&video, &scratch) {
-                            Ok(transcript) => audio_transcript = Some(transcript),
-                            Err(issue) => limitations.push(issue),
+                }
+                if let Some(transcript) = caption_result.as_ref() {
+                    speech_status = json!({
+                        "status": "available",
+                        "source": transcript.source,
+                        "language": transcript.language,
+                        "cues_field": "captions"
+                    });
+                } else if audio_stream == Some(false) {
+                    speech_status = json!({"status":"unavailable_no_audio_stream"});
+                    limitations.push("Speech text is unavailable: no usable published captions and no audio stream.".to_owned());
+                } else if !executable_available("whisper") {
+                    speech_status = json!({"status":"unavailable_missing_local_whisper"});
+                    limitations.push("Speech text is unavailable: no usable published captions and local Whisper is not installed. Install the local Whisper CLI to transcribe audio.".to_owned());
+                } else {
+                    match local_transcription(&video, &scratch) {
+                        Ok(transcript) => {
+                            speech_status = json!({
+                                "status": "available",
+                                "source": transcript.source,
+                                "language": transcript.language,
+                                "cues_field": "audio_transcript"
+                            });
+                            audio_transcript = Some(transcript);
+                        }
+                        Err(issue) => {
+                            speech_status = json!({"status":"unavailable_local_transcription_failed","reason":issue});
+                            limitations.push(format!("Speech text is unavailable: {issue}"));
                         }
                     }
+                }
+                if caption_result.is_none()
+                    && !limitations
+                        .iter()
+                        .any(|item| item.starts_with("Published caption retrieval failed:"))
+                {
+                    limitations
+                        .push("No usable published WebVTT captions were available.".to_owned());
                 }
             }
             let manifest = json!({
                 "source_url": url, "platform": platform, "mode": mode, "analysis": analysis,
                 "duration_seconds": duration, "video_path": video,
                 "frames": frames, "audio_transcript": transcript_json(audio_transcript.as_ref()),
+                "speech": speech_status,
+                "on_screen_text": on_screen_text,
                 "limitations": limitations, "captions": transcript_json(caption_result.as_ref())
             });
             let name = if analysis == "combined" {
@@ -1384,15 +1653,16 @@ fn parse_timestamp_list(value: &str) -> Result<Vec<f64>, String> {
 
 fn parse_args(
     args: &[String],
-) -> Result<(String, String, String, PathBuf, Option<Vec<f64>>), String> {
+) -> Result<(String, String, String, PathBuf, Option<Vec<f64>>, bool), String> {
     if args.len() < 2 || args[1] != "extract" {
-        return Err("Usage: watch-short-videos extract URL [--analysis scan|captions|combined|transcript|visual] [--mode fast|full] [--timestamps SEC,SEC,...] [--output DIR]".to_owned());
+        return Err("Usage: watch-short-videos extract URL [--analysis scan|captions|combined|transcript|visual] [--mode fast|full] [--timestamps SEC,SEC,...] [--include-frames] [--output DIR]".to_owned());
     }
     let mut url = None;
     let mut mode = "fast".to_owned();
     let mut analysis = "combined".to_owned();
     let mut output = PathBuf::from(".watch-short-videos-cache");
     let mut timestamps = None;
+    let mut include_frames = false;
     let mut index = 2;
     while index < args.len() {
         match args[index].as_str() {
@@ -1409,6 +1679,7 @@ fn parse_args(
                     _ => timestamps = Some(parse_timestamp_list(value)?),
                 }
             }
+            "--include-frames" => include_frames = true,
             value if value.starts_with('-') => return Err(format!("Unknown argument {value}")),
             value if url.is_none() => url = Some(value.to_owned()),
             value => return Err(format!("Unexpected argument {value}")),
@@ -1421,18 +1692,28 @@ fn parse_args(
         analysis,
         output,
         timestamps,
+        include_frames,
     ))
 }
 
 fn main() {
     let args = env::args().collect::<Vec<_>>();
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-        println!("Usage: watch-short-videos extract URL [--analysis scan|captions|combined|transcript|visual] [--mode fast|full] [--timestamps SEC,SEC,...] [--output DIR]\n\nCaptions retrieves published WebVTT without downloading video or using FFmpeg or Whisper. Scan reports ranked local media moments without transcribing or exporting frames.");
+        println!("Usage: watch-short-videos extract URL [--analysis scan|captions|combined|transcript|visual] [--mode fast|full] [--timestamps SEC,SEC,...] [--include-frames] [--output DIR]\n\nCombined returns timestamped speech plus local OCR text; frame images are omitted unless --include-frames is passed. Captions retrieves published WebVTT without downloading video or using FFmpeg or Whisper. Scan reports ranked local media moments without transcribing, OCR, or exporting frames.");
         return;
     }
-    match parse_args(&args).and_then(|(url, mode, analysis, output, timestamps)| {
-        execute(&url, &mode, &analysis, &output, timestamps.as_deref())
-    }) {
+    match parse_args(&args).and_then(
+        |(url, mode, analysis, output, timestamps, include_frames)| {
+            execute(
+                &url,
+                &mode,
+                &analysis,
+                &output,
+                timestamps.as_deref(),
+                include_frames,
+            )
+        },
+    ) {
         Ok(path) => println!("{}", path.display()),
         Err(error) => {
             eprintln!("Extraction failed: {error}");
@@ -1538,5 +1819,19 @@ mod tests {
             "facebook"
         );
         assert!(platform("https://facebook.com.evil.test/reel/42").is_err());
+    }
+
+    #[test]
+    fn screen_text_removes_unchanged_overlay_lines_but_keeps_changes_and_returns() {
+        let first = vec!["Persistent title".to_owned(), "Phase one".to_owned()];
+        let same = vec!["persistent title".to_owned(), "Phase one".to_owned()];
+        let second = vec!["Persistent title".to_owned(), "Phase two".to_owned()];
+        assert!(changed_screen_lines(&first, &same).is_empty());
+        assert_eq!(changed_screen_lines(&first, &second), vec!["Phase two"]);
+        assert_eq!(changed_screen_lines(&second, &first), vec!["Phase one"]);
+        assert_eq!(
+            changed_screen_lines(&["STOP!".to_owned()], &["STOP?".to_owned()]),
+            vec!["STOP?"]
+        );
     }
 }
